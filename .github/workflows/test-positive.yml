@@ -83,3 +83,120 @@ jobs:
           comment_id: ${{ needs.assert.outputs.comment-id }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Regression scenario: an untagged draft matching 'include_regex' sits between the current release and the real
+  # previous release in 'listReleases' order (as release-drafter leaves them in monorepos). Selecting the draft makes
+  # 'compareCommits' 404, so the action must skip it and compare against the published release instead.
+  create-draft-scenario:
+    runs-on: ubuntu-latest
+    needs: [setup]
+    steps:
+      - id: create-releases
+        run: |
+          set -euo pipefail
+          prefix="v0.0.0-test.draft.${GITHUB_SHA::7}"
+          echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          parent_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" -q '.parents[0].sha')
+
+          create() {
+            gh api "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="${prefix}-$1" -f target_commitish="$2" -F draft="$3" -F prerelease=true -f make_latest=false \
+              -f body="Created by ${GITHUB_WORKFLOW} (will be automatically deleted)." -q '.id'
+          }
+
+          # 'listReleases' orders by creation time, newest first, so create oldest first. The sleeps keep the
+          # second-granularity 'created_at' values distinct.
+          # IDs are written as soon as each release exists so teardown can clean up after a partial failure.
+          id=$(create previous "${parent_sha}" false)
+          echo "previous-id=${id}" >> "$GITHUB_OUTPUT"
+          sleep 2
+          # Branch-targeted like release-drafter's drafts; a SHA target equal to the current release's would be
+          # skipped by the action's same-SHA guard and hide the bug.
+          id=$(create pending "${GITHUB_REF_NAME}" true)
+          echo "pending-id=${id}" >> "$GITHUB_OUTPUT"
+          sleep 2
+          id=$(create current "${GITHUB_SHA}" false)
+          echo "current-id=${id}" >> "$GITHUB_OUTPUT"
+          echo "tag=${prefix}-current" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify scenario preconditions
+        run: |
+          set -euo pipefail
+          order=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            -q ".[] | select(.tag_name | startswith(\"${PREFIX}-\")) | .tag_name" | paste -sd, -)
+          expected="${PREFIX}-current,${PREFIX}-pending,${PREFIX}-previous"
+          if [ "${order}" != "${expected}" ]; then
+            echo "::error::Unexpected listReleases order '${order}', expected '${expected}'"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PREFIX}-pending" > /dev/null 2>&1; then
+            echo "::error::Draft release ${PREFIX}-pending unexpectedly has a git tag"
+            exit 1
+          fi
+        env:
+          PREFIX: ${{ steps.create-releases.outputs.prefix }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      prefix: ${{ steps.create-releases.outputs.prefix }}
+      tag: ${{ steps.create-releases.outputs.tag }}
+      previous-id: ${{ steps.create-releases.outputs.previous-id }}
+      pending-id: ${{ steps.create-releases.outputs.pending-id }}
+      current-id: ${{ steps.create-releases.outputs.current-id }}
+  assert-draft-scenario:
+    runs-on: ubuntu-latest
+    needs: [create-draft-scenario]
+    outputs:
+      comment-id: ${{ steps.fc.outputs.comment-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        id: action
+        with:
+          tag: ${{ needs.create-draft-scenario.outputs.tag }}
+          include_regex: 'v0\.0\.0-test\.draft\..*' # Matches the draft too; it must be skipped
+      - name: debug
+        run: |
+          echo "${{ fromJSON(steps.action.outputs.result) }}"
+      - name: Find Comment
+        uses: peter-evans/find-comment@v3
+        id: fc
+        with:
+          issue-number: ${{ fromJSON(steps.action.outputs.result).comments[0].pull_request }}
+          body-includes: ${{ needs.create-draft-scenario.outputs.tag }}
+      - name: Fail if comment was not found
+        if: ${{ steps.fc.outputs.comment-id == '' }}
+        run: |
+          exit 1
+  teardown-draft-scenario:
+    runs-on: ubuntu-latest
+    needs: [create-draft-scenario, assert-draft-scenario]
+    if: ${{ always() }}
+    steps:
+      - name: Delete Test Releases + Tags
+        run: |
+          for id in ${CURRENT_ID} ${PENDING_ID} ${PREVIOUS_ID}; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+          done
+          if [ -n "${PREFIX}" ]; then
+            for name in current previous; do
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PREFIX}-${name}" \
+                || echo "::warning::Could not delete tag ${PREFIX}-${name}"
+            done
+          fi
+        env:
+          PREFIX: ${{ needs.create-draft-scenario.outputs.prefix }}
+          CURRENT_ID: ${{ needs.create-draft-scenario.outputs.current-id }}
+          PENDING_ID: ${{ needs.create-draft-scenario.outputs.pending-id }}
+          PREVIOUS_ID: ${{ needs.create-draft-scenario.outputs.previous-id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: octokit/request-action@v2.x
+        name: Delete Test Release Comment
+        if: ${{ always() && needs.assert-draft-scenario.outputs.comment-id != 0 }}
+        with:
+          route: DELETE /repos/{owner}/{repo}/issues/comments/{comment_id}
+          owner: "${{ github.event.repository.owner.login }}"
+          repo: "${{ github.event.repository.name }}"
+          comment_id: ${{ needs.assert-draft-scenario.outputs.comment-id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
