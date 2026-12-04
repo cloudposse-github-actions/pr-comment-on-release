@@ -120,8 +120,9 @@ runs:
           }
 
           // Find a previous release in order to find commits and later use them to find associated pull requests.
-          // This must be paginated: releases are returned newest-first by creation date (not publication date),
-          // so a release published from a long-lived draft can sit well beyond the first page.
+          // This must be paginated: releases are returned newest-first by 'created_at', which for a published release is
+          // the date of its commit (not its publication date), so a release published from a long-lived draft can sit
+          // well beyond the first page. Untagged drafts can sort above or below the current release.
           const releases = await github.paginate(github.rest.repos.listReleases, {
             owner: context.repo.owner,
             repo: context.repo.repo,
